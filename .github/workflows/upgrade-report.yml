@@ -1,0 +1,299 @@
+name: Re-Mint 4.14 upgrade report
+
+# Standalone repo: only this file is needed. It measures how much of the newer 4.14.y
+# (and OpenELA 4.14.357) would conflict with the Mint source before any real merge is tried.
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Mint source repository"
+        default: "FreshROMs/android_kernel_samsung_exynos9610_mint"
+      source_ref:
+        description: "Branch or tag of the Mint source"
+        default: "android-14.0"
+      base_tag:
+        description: "Upstream tag Mint is based on (empty = read from Makefile)"
+        default: ""
+      targets:
+        description: "Comma separated upstream tags to compare against (file-level)"
+        default: "v4.14.250,v4.14.300,v4.14.336,v4.14.357-openela"
+      commit_level:
+        description: "Also simulate every commit up to commit_target (slow, ~20-40 min)"
+        type: boolean
+        default: false
+      commit_target:
+        description: "Final OpenELA tag for the commit-level simulation"
+        default: "v4.14.357-openela"
+  push:
+    paths:
+      - ".github/workflows/upgrade-report.yml"
+
+permissions:
+  contents: read
+
+env:
+  SRC_REPO: ${{ inputs.source_repo || 'FreshROMs/android_kernel_samsung_exynos9610_mint' }}
+  SRC_REF: ${{ inputs.source_ref || 'android-14.0' }}
+  BASE_TAG: ${{ inputs.base_tag || '' }}
+  TARGETS: ${{ inputs.targets || 'v4.14.250,v4.14.300,v4.14.336,v4.14.357-openela' }}
+  COMMIT_LEVEL: ${{ inputs.commit_level && 'true' || 'false' }}
+  COMMIT_TARGET: ${{ inputs.commit_target || 'v4.14.357-openela' }}
+
+jobs:
+  report:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 170
+    steps:
+      - name: Write analyzers
+        run: |
+          mkdir -p tools out
+          cat > tools/analyze_files.py <<'PYEOF1'
+          #!/usr/bin/env python3
+          """File-level upgrade analysis.
+
+          usage: analyze_files.py <mint_dir> <ref_repo> <base_tag> <target1,target2,...> <out_dir>
+
+          For every target, diff <base_tag>..<target> in <ref_repo> and test each file diff
+          against the Mint working tree with `git apply --check`:
+            clean     applies as-is
+            already   reverse-applies cleanly (Mint already contains this change)
+            fuzzy     applies only with reduced context (-C1)
+            conflict  does not apply
+            missing   the file does not exist in Mint (or was deleted there)
+            binary    binary diff (not analysed)
+          """
+          import collections, json, os, re, subprocess, sys
+
+          mint, ref, base, targets, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split(","), sys.argv[5]
+          os.makedirs(out, exist_ok=True)
+
+          SAMSUNG = ("arch/arm64", "drivers/soc/samsung", "drivers/gpu/arm", "drivers/cpufreq", "drivers/devfreq",
+                     "kernel/sched", "drivers/staging", "drivers/media", "drivers/video", "sound/soc/samsung",
+                     "drivers/thermal", "drivers/mmc", "drivers/scsi/ufs", "drivers/usb", "security", "include/linux/sched")
+
+
+          def git(repo, *args, data=None):
+              return subprocess.run(["git", "-C", repo, *args], input=data, capture_output=True)
+
+
+          def split_diff(blob):
+              parts = re.split(rb"(?m)^(?=diff --git )", blob)
+              res = []
+              for p in parts:
+                  m = re.match(rb"diff --git a/(.*?) b/(.*)\n", p)
+                  if m:
+                      res.append((m.group(2).decode(errors="replace"), p))
+              return res
+
+
+          def area(path):
+              segs = path.split("/")
+              return "/".join(segs[:2]) if len(segs) > 2 else segs[0]
+
+
+          summary = {}
+          for target in targets:
+              target = target.strip()
+              raw = git(ref, "diff", "--no-renames", "--full-index", base, target).stdout
+              files = split_diff(raw)
+              stats = collections.Counter()
+              by_area = collections.defaultdict(collections.Counter)
+              conflicts = []
+              hunks_failed = 0
+              for path, patch in files:
+                  if b"GIT binary patch" in patch or b"\nBinary files" in patch:
+                      cat = "binary"
+                  else:
+                      r = git(mint, "apply", "--check", "--whitespace=nowarn", "-", data=patch)
+                      if r.returncode == 0:
+                          cat = "clean"
+                      else:
+                          err = r.stderr.decode(errors="replace")
+                          if "No such file" in err or "does not exist in index" in err:
+                              cat = "missing"
+                          elif git(mint, "apply", "--check", "-R", "--whitespace=nowarn", "-", data=patch).returncode == 0:
+                              cat = "already"
+                          elif git(mint, "apply", "--check", "-C1", "--whitespace=nowarn", "-", data=patch).returncode == 0:
+                              cat = "fuzzy"
+                          else:
+                              cat = "conflict"
+                              n = err.count("patch failed")
+                              hunks_failed += max(n, 1)
+                              conflicts.append((path, max(n, 1)))
+                  stats[cat] += 1
+                  by_area[area(path)][cat] += 1
+              summary[target] = {"files": len(files), "stats": dict(stats), "hunks_failed": hunks_failed}
+              with open(os.path.join(out, "files_%s.json" % target.replace("/", "_")), "w") as f:
+                  json.dump({"stats": dict(stats), "conflicts": conflicts,
+                             "by_area": {k: dict(v) for k, v in by_area.items()}}, f, indent=1)
+
+              lines = ["### %s  (base %s)" % (target, base), "",
+                       "| category | files |", "|---|---|"]
+              for k in ("clean", "already", "fuzzy", "conflict", "missing", "binary"):
+                  lines.append("| %s | %d |" % (k, stats.get(k, 0)))
+              lines.append("| **total** | **%d** |" % len(files))
+              lines += ["", "Failed hunks (conflict files): **%d**" % hunks_failed, ""]
+              sam = [(a, c) for a, c in by_area.items() if c.get("conflict") and a.startswith(SAMSUNG)]
+              other = [(a, c) for a, c in by_area.items() if c.get("conflict") and not a.startswith(SAMSUNG)]
+              for title, rows in (("Conflicts in Samsung-sensitive areas", sam), ("Conflicts elsewhere", other)):
+                  if rows:
+                      lines += ["**%s**" % title, "", "| area | conflict files |", "|---|---|"]
+                      for a, c in sorted(rows, key=lambda x: -x[1]["conflict"])[:30]:
+                          lines.append("| `%s` | %d |" % (a, c["conflict"]))
+                      lines.append("")
+              lines += ["<details><summary>Conflict file list</summary>", "", "```"]
+              lines += ["%s (%d hunks)" % (p, n) for p, n in sorted(conflicts)[:400]]
+              lines += ["```", "</details>", ""]
+              open(os.path.join(out, "report_%s.md" % target.replace("/", "_")), "w").write("\n".join(lines))
+              print("\n".join(lines[:14]))
+
+          json.dump(summary, open(os.path.join(out, "summary.json"), "w"), indent=1)
+          PYEOF1
+          cat > tools/analyze_commits.py <<'PYEOF2'
+          #!/usr/bin/env python3
+          """Commit-level upgrade simulation.
+
+          usage: analyze_commits.py <mint_dir> <patch_stream> <out_dir>
+
+          <patch_stream> is the output of
+            git log -p --no-merges --reverse --format='commit_marker %H %s' BASE..TARGET
+          Each commit is applied in order onto the Mint working tree (like a cherry-pick series):
+            applied   applied cleanly
+            fuzzy     applied with reduced context (-C1)
+            already   change is already present in Mint
+            conflict  could not be applied (later dependent commits may fail too)
+            missing   touches a file that does not exist in Mint
+          The working tree is modified; run it on a throwaway checkout.
+          """
+          import collections, csv, os, re, subprocess, sys
+
+          mint, stream, out = sys.argv[1], sys.argv[2], sys.argv[3]
+          os.makedirs(out, exist_ok=True)
+          data = open(stream, "rb").read()
+          chunks = re.split(rb"(?m)^commit_marker ([0-9a-f]{40}) ?(.*)$", data)
+          # chunks: [pre, sha, subject, body, sha, subject, body, ...]
+
+
+          def git(*args, data=None):
+              return subprocess.run(["git", "-C", mint, *args], input=data, capture_output=True)
+
+
+          stats = collections.Counter()
+          rows = []
+          area_conf = collections.Counter()
+          for i in range(1, len(chunks) - 2, 3):
+              sha, subj, body = chunks[i].decode(), chunks[i + 1].decode(errors="replace"), chunks[i + 2]
+              if b"diff --git " not in body:
+                  continue
+              patch = body[body.index(b"diff --git "):]
+              files = [m.decode(errors="replace") for m in re.findall(rb"(?m)^diff --git a/.*? b/(.*)$", patch)]
+              if b"GIT binary patch" in patch:
+                  patch = re.sub(rb"(?s)diff --git [^\n]*\nnew file mode[^\n]*\nindex[^\n]*\nGIT binary patch.*?(?=\ndiff --git |\Z)", b"", patch)
+              r = git("apply", "--whitespace=nowarn", "-", data=patch)
+              err0 = r.stderr.decode(errors="replace")
+              if r.returncode == 0:
+                  st = "applied"
+              elif git("apply", "--check", "-R", "--whitespace=nowarn", "-", data=patch).returncode == 0:
+                  st = "already"
+              elif git("apply", "-C1", "--whitespace=nowarn", "-", data=patch).returncode == 0:
+                  st = "fuzzy"
+              elif "No such file" in err0 or "does not exist in index" in err0:
+                  st = "missing"
+              else:
+                  st = "conflict"
+                  for f in files:
+                      segs = f.split("/")
+                      area_conf["/".join(segs[:2]) if len(segs) > 2 else segs[0]] += 1
+              stats[st] += 1
+              rows.append((sha, st, subj, ";".join(files[:6])))
+
+          with open(os.path.join(out, "commits.csv"), "w", newline="") as f:
+              w = csv.writer(f)
+              w.writerow(["sha", "status", "subject", "files"])
+              w.writerows(rows)
+
+          total = sum(stats.values())
+          lines = ["## Commit-level simulation", "", "| status | commits |", "|---|---|"]
+          for k in ("applied", "fuzzy", "already", "missing", "conflict"):
+              lines.append("| %s | %d |" % (k, stats.get(k, 0)))
+          lines.append("| **total** | **%d** |" % total)
+          if total:
+              lines += ["", "Conflict rate: **%.1f%%**" % (100.0 * stats.get("conflict", 0) / total), ""]
+          lines += ["**Top conflicting areas**", "", "| area | commits |", "|---|---|"]
+          for a, c in area_conf.most_common(25):
+              lines.append("| `%s` | %d |" % (a, c))
+          lines += ["", "<details><summary>First 300 conflicting commits</summary>", "", "```"]
+          lines += ["%s %s" % (s[:12], sub) for s, st, sub, fl in rows if st == "conflict"][:300]
+          lines += ["```", "</details>"]
+          open(os.path.join(out, "commit_report.md"), "w").write("\n".join(lines))
+          print("\n".join(lines[:12]))
+          PYEOF2
+          python3 -m py_compile tools/analyze_files.py tools/analyze_commits.py
+
+      - name: Clone Mint source
+        run: |
+          git clone --depth 1 -b "$SRC_REF" "https://github.com/$SRC_REPO" mint
+          git -C mint log -1 --oneline
+          V=$(sed -n 's/^VERSION = //p' mint/Makefile | head -1)
+          P=$(sed -n 's/^PATCHLEVEL = //p' mint/Makefile | head -1)
+          S=$(sed -n 's/^SUBLEVEL = //p' mint/Makefile | head -1)
+          BASE="${BASE_TAG:-v$V.$P.$S}"
+          echo "Mint kernel version: $V.$P.$S  -> base tag: $BASE"
+          echo "BASE=$BASE" >> "$GITHUB_ENV"
+
+      - name: Fetch upstream reference tags (shallow)
+        run: |
+          mkdir ref && cd ref && git init -q
+          fetch_tag() {
+            tag="$1"
+            case "$tag" in
+              *-openela) urls="https://github.com/openela/kernel-lts.git" ;;
+              *) urls="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git https://github.com/gregkh/linux.git" ;;
+            esac
+            for u in $urls; do
+              if git fetch -q --depth=1 --no-tags "$u" "refs/tags/$tag:refs/tags/$tag"; then
+                echo "fetched $tag from $u"; return 0
+              fi
+            done
+            echo "WARNING: could not fetch $tag"; return 1
+          }
+          fetch_tag "$BASE"
+          OK=""
+          for t in $(echo "$TARGETS" | tr ',' ' '); do
+            fetch_tag "$t" && OK="$OK,$t"
+          done
+          echo "TARGETS_OK=${OK#,}" >> "$GITHUB_ENV"
+
+      - name: File-level analysis
+        run: |
+          python3 tools/analyze_files.py mint ref "$BASE" "$TARGETS_OK" out
+          {
+            echo "# Re-Mint 4.14 upgrade report"
+            echo "Mint: \`$SRC_REPO@$SRC_REF\`  base: \`$BASE\`"
+            echo
+            cat out/report_*.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit-level simulation
+        if: ${{ env.COMMIT_LEVEL == 'true' }}
+        run: |
+          git clone -q --bare --filter=blob:none --single-branch -b linux-4.14.y \
+            https://github.com/openela/kernel-lts.git ref_full.git
+          cd ref_full.git
+          if ! git rev-parse -q --verify "refs/tags/$BASE^{commit}" >/dev/null; then
+            git fetch -q --filter=blob:none https://github.com/gregkh/linux.git "refs/tags/$BASE:refs/tags/$BASE"
+          fi
+          git rev-list --count --no-merges "$BASE..$COMMIT_TARGET"
+          git log -p --no-merges --reverse --format='commit_marker %H %s' "$BASE..$COMMIT_TARGET" > ../stream.txt
+          cd ..
+          ls -l stream.txt
+          python3 tools/analyze_commits.py mint stream.txt out
+          cat out/commit_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-report
+          path: out/
+          if-no-files-found: ignore
