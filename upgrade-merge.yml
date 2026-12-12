@@ -1,0 +1,335 @@
+name: Re-Mint upgrade (merge 4.14.y / OpenELA + build)
+
+# Standalone repo: only this file is needed.
+# 1) clones the Mint source, 2) three-way merges the upstream range base_tag..target_tag file by file,
+# 3) optionally builds a flashable zip.  Reports and conflict files are always uploaded.
+on:
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: "Upstream tag to merge up to"
+        default: "v4.14.357-openela"
+      policy:
+        description: "What to do with conflicting files"
+        type: choice
+        default: keep-mint
+        options: [keep-mint, upstream, markers]
+      build:
+        description: "Build a zip after the merge"
+        type: boolean
+        default: true
+      selinux:
+        description: "SELinux mode"
+        type: choice
+        default: enforcing
+        options: [enforcing, permissive]
+      oc:
+        description: "Apply the Re: Mint overclock source patch"
+        type: boolean
+        default: true
+      oc_big:
+        description: "Big cluster max (kHz)"
+        default: "2600000"
+      oc_little:
+        description: "Little cluster max (kHz)"
+        default: "2054000"
+      source_repo:
+        description: "Mint source repository"
+        default: "FreshROMs/android_kernel_samsung_exynos9610_mint"
+      source_ref:
+        description: "Branch or tag of the Mint source"
+        default: "android-14.0"
+      base_tag:
+        description: "Upstream tag Mint is based on (empty = read from Makefile)"
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  TARGET: ${{ inputs.target_tag || 'v4.14.357-openela' }}
+  POLICY: ${{ inputs.policy || 'keep-mint' }}
+  DO_BUILD: ${{ inputs.build && 'true' || 'false' }}
+  SELINUX: ${{ inputs.selinux || 'enforcing' }}
+  OC: ${{ inputs.oc && 'true' || 'false' }}
+  OC_BIG: ${{ inputs.oc_big || '2600000' }}
+  OC_LITTLE: ${{ inputs.oc_little || '2054000' }}
+  SRC_REPO: ${{ inputs.source_repo || 'FreshROMs/android_kernel_samsung_exynos9610_mint' }}
+  SRC_REF: ${{ inputs.source_ref || 'android-14.0' }}
+  BASE_TAG: ${{ inputs.base_tag || '' }}
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 170
+    steps:
+      - name: Write merge tool
+        run: |
+          mkdir -p tools out
+          cat > tools/merge_upstream.py <<'PYEOF1'
+          #!/usr/bin/env python3
+          """Three-way file merge of an upstream kernel range into the Mint working tree.
+
+          usage: merge_upstream.py <mint_dir> <ref_repo> <base_tag> <target_tag> <out_dir> <policy>
+
+          For every file changed between <base_tag> and <target_tag> in <ref_repo>, merge
+          (Mint version, base version, upstream version) with `git merge-file`.
+
+          policy (what to do with files that have real conflicts):
+            keep-mint   leave the Mint file untouched, list it for manual porting   (default, builds)
+            upstream    take the upstream side for conflicting hunks, except in CRITICAL paths (kept as Mint)
+            markers     write the file with conflict markers (the build will fail; for manual editing)
+          """
+          import collections, json, os, re, subprocess, sys, tempfile
+
+          mint, ref, base, target, out, policy = sys.argv[1:7]
+          os.makedirs(out, exist_ok=True)
+          CONF_DIR = os.path.join(out, "conflict_files")
+          os.makedirs(CONF_DIR, exist_ok=True)
+
+          CRITICAL = ("kernel/sched", "mm/", "arch/arm64", "security/", "fs/exec.c", "fs/namespace.c",
+                      "drivers/thermal/samsung", "drivers/scsi/ufs", "drivers/mmc/host/dw_mmc.c",
+                      "drivers/usb/dwc3", "drivers/staging/android", "drivers/soc/samsung", "drivers/cpufreq",
+                      "drivers/devfreq", "drivers/gpu/arm", "include/linux/sched", "Makefile")
+
+
+          def git(repo, *args, data=None):
+              return subprocess.run(["git", "-C", repo, *args], input=data, capture_output=True)
+
+
+          def blob(rev, path):
+              r = git(ref, "show", "%s:%s" % (rev, path))
+              return r.stdout if r.returncode == 0 else None
+
+
+          def area(path):
+              s = path.split("/")
+              return "/".join(s[:2]) if len(s) > 2 else s[0]
+
+
+          def is_critical(path):
+              return path.startswith(CRITICAL)
+
+
+          raw = git(ref, "diff", "--raw", "--no-renames", base, target).stdout.decode(errors="replace").splitlines()
+          entries = []
+          for line in raw:
+              m = re.match(r":(\d+) (\d+) \w+ \w+ (\w)\t(.*)", line)
+              if m:
+                  entries.append((m.group(3), m.group(4), m.group(2)))
+
+          stats = collections.Counter()
+          conflicts = []          # (path, regions)
+          by_area = collections.defaultdict(collections.Counter)
+          applied_conflicts = []
+
+
+          def write(path, data, mode=None):
+              full = os.path.join(mint, path)
+              os.makedirs(os.path.dirname(full), exist_ok=True)
+              existed = os.path.exists(full)
+              with open(full, "wb") as f:
+                  f.write(data)
+              if mode == "100755":
+                  os.chmod(full, 0o755)
+              elif not existed:
+                  os.chmod(full, 0o644)
+
+
+          for st, path, newmode in entries:
+              full = os.path.join(mint, path)
+              ours = open(full, "rb").read() if os.path.isfile(full) else None
+              cat = None
+              if st == "A":
+                  theirs = blob(target, path)
+                  if ours is None:
+                      write(path, theirs, newmode); cat = "added"
+                  elif ours == theirs:
+                      cat = "already"
+                  else:
+                      cat = "conflict"; conflicts.append((path, 1))
+              elif st == "D":
+                  b = blob(base, path)
+                  if ours is None:
+                      cat = "already"
+                  elif ours == b:
+                      os.remove(full); cat = "deleted"
+                  else:
+                      cat = "conflict"; conflicts.append((path, 1))
+              else:  # M / T
+                  b, theirs = blob(base, path), blob(target, path)
+                  if ours is None:
+                      cat = "missing"
+                  elif ours == theirs:
+                      cat = "already"
+                  elif ours == b:
+                      write(path, theirs, newmode); cat = "fast-forward"
+                  elif b is None or theirs is None or b"\0" in ours or b"\0" in (b or b"") or b"\0" in (theirs or b""):
+                      cat = "conflict"; conflicts.append((path, 1))
+                  else:
+                      with tempfile.TemporaryDirectory() as td:
+                          fo, fb, ft = (os.path.join(td, n) for n in ("o", "b", "t"))
+                          open(fo, "wb").write(ours); open(fb, "wb").write(b); open(ft, "wb").write(theirs)
+                          r = git(td, "merge-file", "-p", "-L", "mint", "-L", "base", "-L", "upstream", fo, fb, ft)
+                          if r.returncode == 0:
+                              write(path, r.stdout, newmode); cat = "merged"
+                          elif r.returncode > 0:
+                              cat = "conflict"; conflicts.append((path, r.returncode))
+                              if len(r.stdout) < 400000:
+                                  cp = os.path.join(CONF_DIR, path.replace("/", "__") + ".conflict")
+                                  open(cp, "wb").write(r.stdout)
+                              if policy == "markers":
+                                  write(path, r.stdout, newmode)
+                              elif policy == "upstream" and not is_critical(path):
+                                  r2 = git(td, "merge-file", "-p", "--theirs", "-L", "mint", "-L", "base", "-L", "upstream", fo, fb, ft)
+                                  write(path, r2.stdout, newmode); applied_conflicts.append(path)
+                          else:
+                              cat = "error"
+              stats[cat] += 1
+              by_area[area(path)][cat] += 1
+
+          total = sum(stats.values())
+          lines = ["# Upstream merge: %s -> %s" % (base, target), "",
+                   "policy: `%s`" % policy, "", "| result | files |", "|---|---|"]
+          for k in ("fast-forward", "merged", "added", "deleted", "already", "missing", "conflict", "error"):
+              lines.append("| %s | %d |" % (k, stats.get(k, 0)))
+          lines.append("| **total** | **%d** |" % total)
+          regions = sum(n for _, n in conflicts)
+          lines += ["", "Conflict files: **%d**, conflict regions: **%d**" % (len(conflicts), regions), ""]
+          if policy == "upstream":
+              lines.append("Conflict files resolved to upstream (non-critical paths): %d" % len(applied_conflicts))
+              lines.append("")
+          rows = [(a, c["conflict"]) for a, c in by_area.items() if c.get("conflict")]
+          lines += ["| area | conflict files | critical |", "|---|---|---|"]
+          for a, n in sorted(rows, key=lambda x: -x[1])[:40]:
+              lines.append("| `%s` | %d | %s |" % (a, n, "yes" if is_critical(a + "/") else "") )
+          lines += ["", "<details><summary>All conflict files (regions)</summary>", "", "```"]
+          lines += ["%-4d %s%s" % (n, p, "  [critical]" if is_critical(p) else "") for p, n in sorted(conflicts, key=lambda x: -x[1])]
+          lines += ["```", "</details>", ""]
+          open(os.path.join(out, "merge_report.md"), "w").write("\n".join(lines))
+          json.dump({"stats": dict(stats), "conflicts": conflicts, "regions": regions,
+                     "resolved_to_upstream": applied_conflicts}, open(os.path.join(out, "merge_summary.json"), "w"), indent=1)
+          with open(os.path.join(out, "conflicts.tsv"), "w") as f:
+              f.write("regions\tcritical\tpath\n")
+              for p, n in sorted(conflicts, key=lambda x: -x[1]):
+                  f.write("%d\t%s\t%s\n" % (n, "yes" if is_critical(p) else "", p))
+          print("\n".join(lines[:18]))
+          PYEOF1
+          python3 -m py_compile tools/merge_upstream.py
+
+      - name: Free disk space and install dependencies
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get update
+          sudo apt-get install -y libelf-dev bzip2 bc p7zip-full jq git python3 python-is-python3 zip cpio
+
+      - name: Clone Mint source
+        run: |
+          git clone --depth 1 -b "$SRC_REF" "https://github.com/$SRC_REPO" kernel
+          git -C kernel log -1 --oneline
+          V=$(sed -n 's/^VERSION = //p' kernel/Makefile | head -1)
+          P=$(sed -n 's/^PATCHLEVEL = //p' kernel/Makefile | head -1)
+          S=$(sed -n 's/^SUBLEVEL = //p' kernel/Makefile | head -1)
+          BASE="${BASE_TAG:-v$V.$P.$S}"
+          echo "Mint kernel version: $V.$P.$S  -> base tag: $BASE"
+          echo "BASE=$BASE" >> "$GITHUB_ENV"
+
+      - name: Fetch upstream reference tags (shallow)
+        run: |
+          mkdir ref && cd ref && git init -q
+          fetch_tag() {
+            tag="$1"
+            case "$tag" in
+              *-openela) urls="https://github.com/openela/kernel-lts.git" ;;
+              *) urls="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git https://github.com/gregkh/linux.git" ;;
+            esac
+            for u in $urls; do
+              if git fetch -q --depth=1 --no-tags "$u" "refs/tags/$tag:refs/tags/$tag"; then
+                echo "fetched $tag from $u"; return 0
+              fi
+            done
+            echo "ERROR: could not fetch $tag"; return 1
+          }
+          fetch_tag "$BASE"
+          fetch_tag "$TARGET"
+
+      - name: Three-way merge of the upstream range
+        run: |
+          python3 tools/merge_upstream.py kernel ref "$BASE" "$TARGET" out "$POLICY"
+          cat out/merge_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fix kernel version after the merge
+        working-directory: kernel
+        run: |
+          NEW="${TARGET#v}"; NEW="${NEW%%-*}"; SUB="${NEW##*.}"
+          echo "Setting SUBLEVEL to $SUB"
+          sed -i "s/^SUBLEVEL = .*/SUBLEVEL = $SUB/" Makefile
+          head -5 Makefile
+          git status --short | wc -l
+
+      - name: Upload merge reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: merge-report
+          path: out/
+          if-no-files-found: ignore
+
+      - name: Re Mint branding
+        if: ${{ env.DO_BUILD == 'true' }}
+        working-directory: kernel
+        run: |
+          sed -i 's/ - Mint \$KERNEL_BUILD_VERSION/ - Re: Mint $KERNEL_BUILD_VERSION/; s/ - Mint Beta \$GITHUB_RUN_NUMBER/ - Re: Mint $GITHUB_RUN_NUMBER/; s/Clembot/ibralyam/; s/Lumiose-CI/Re-Mint-CI/' build.sh
+          grep -n 'LOCALVERSION=\|KBUILD_BUILD' build.sh | head
+
+      - name: Overclock source patch
+        if: ${{ env.DO_BUILD == 'true' && env.OC == 'true' }}
+        working-directory: kernel
+        run: |
+          python3 - "$OC_BIG" "$OC_LITTLE" <<'PY'
+          import re, sys
+          big = int(sys.argv[1]); little = int(sys.argv[2])
+          path = "drivers/cpufreq/exynos-acme.c"
+          src = open(path, encoding="utf-8").read()
+          if "REMINT_OC" in src:
+              print("OC patch already applied"); sys.exit(0)
+          m = re.search(r"need-awake", src)
+          if not m:
+              sys.exit("ERROR: 'need-awake' not found - source layout differs")
+          n = re.search(r"need_awake\s*=\s*true\s*;", src[m.end():])
+          if not n:
+              sys.exit("ERROR: 'need_awake = true;' not found")
+          pos = m.end() + n.end()
+          patch = ("\n\t/* REMINT_OC: frequency ceiling (little = domain 0, big = domain 1) */\n"
+                   "\tif (domain->id == 0)\n\t\tdomain->max_freq = %d;\n"
+                   "\telse if (domain->id == 1)\n\t\tdomain->max_freq = %d;\n") % (little, big)
+          open(path, "w", encoding="utf-8").write(src[:pos] + patch + src[pos:])
+          print("OC patch applied: little=%d big=%d" % (little, big))
+          PY
+
+      - name: Build kernel
+        if: ${{ env.DO_BUILD == 'true' }}
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          chmod +x build.sh
+          flags="-d a50 -v aosp -a 12 -k -c"
+          if [ "$SELINUX" = "permissive" ]; then flags="$flags -p"; fi
+          echo "build.sh $flags"
+          ./build.sh $flags 2>&1 | tee build.log
+
+      - name: Upload zip
+        if: ${{ env.DO_BUILD == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Re-Mint-${{ env.TARGET }}-${{ env.SELINUX }}
+          path: kernel/out/*.zip
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: ${{ always() && env.DO_BUILD == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: kernel/build.log
+          if-no-files-found: ignore
