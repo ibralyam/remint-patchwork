@@ -1,19 +1,29 @@
 #!/usr/bin/env python3
 """Three-way file merge of an upstream kernel range into the Mint working tree.
 
-usage: merge_upstream.py <mint_dir> <ref_repo> <base_tag> <target_tag> <out_dir> <policy>
+usage: merge_upstream.py <mint_dir> <ref_repo> <base_tag> <target_tag> <out_dir> <policy> [exclude_prefixes] [reference_tree_dir]
 
 For every file changed between <base_tag> and <target_tag> in <ref_repo>, merge
 (Mint version, base version, upstream version) with `git merge-file`.
 
 policy (what to do with files that have real conflicts):
-  keep-mint   leave the Mint file untouched, list it for manual porting   (default, builds)
+  keep-mint   leave the whole Mint file untouched, list it for manual porting
+  ours        merge every non-conflicting upstream change, and in conflicting hunks keep the Mint side
+              (recommended: Mint carries many 4.19/5.x backports that the 4.14 stable code would undo)
+  ref         for conflicting files, copy the version from a reference tree that already carries the same
+              upstream range on a Mint-derived source (e.g. a Mint fork at 4.14.357); falls back to `ours`
+              when the file is not in the reference. Decisions are written to ref_decisions.tsv
   upstream    take the upstream side for conflicting hunks, except in CRITICAL paths (kept as Mint)
   markers     write the file with conflict markers (the build will fail; for manual editing)
+
+exclude_prefixes: comma separated path prefixes that are never merged (the Mint file is kept as is).
 """
 import collections, json, os, re, subprocess, sys, tempfile
 
 mint, ref, base, target, out, policy = sys.argv[1:7]
+exclude = tuple(x for x in (sys.argv[7].split(",") if len(sys.argv) > 7 else []) if x)
+refdir = sys.argv[8] if len(sys.argv) > 8 and sys.argv[8] else ""
+ref_decisions = []
 os.makedirs(out, exist_ok=True)
 CONF_DIR = os.path.join(out, "conflict_files")
 os.makedirs(CONF_DIR, exist_ok=True)
@@ -53,6 +63,25 @@ stats = collections.Counter()
 conflicts = []          # (path, regions)
 by_area = collections.defaultdict(collections.Counter)
 applied_conflicts = []
+excluded = []
+resolved_ours = []
+
+
+def ref_pick(path, ours, theirs):
+    """Return (bytes|None, label). None = reference has no such file."""
+    if not refdir:
+        return None, "no-ref"
+    rp = os.path.join(refdir, path)
+    if not os.path.isfile(rp):
+        return None, "absent-in-ref"
+    data = open(rp, "rb").read()
+    if theirs is not None and data == theirs:
+        label = "ref==upstream"
+    elif ours is not None and data == ours:
+        label = "ref==mint"
+    else:
+        label = "ref-hand-merged"
+    return data, label
 
 
 def write(path, data, mode=None):
@@ -68,6 +97,11 @@ def write(path, data, mode=None):
 
 
 for st, path, newmode in entries:
+    if exclude and path.startswith(exclude):
+        stats["excluded"] += 1
+        by_area[area(path)]["excluded"] += 1
+        excluded.append(path)
+        continue
     full = os.path.join(mint, path)
     ours = open(full, "rb").read() if os.path.isfile(full) else None
     cat = None
@@ -79,6 +113,11 @@ for st, path, newmode in entries:
             cat = "already"
         else:
             cat = "conflict"; conflicts.append((path, 1))
+            if policy == "ref":
+                data, lab = ref_pick(path, ours, theirs)
+                ref_decisions.append((path, lab))
+                if data is not None:
+                    write(path, data, newmode)
     elif st == "D":
         b = blob(base, path)
         if ours is None:
@@ -87,6 +126,12 @@ for st, path, newmode in entries:
             os.remove(full); cat = "deleted"
         else:
             cat = "conflict"; conflicts.append((path, 1))
+            if policy == "ref":
+                rp = os.path.join(refdir, path) if refdir else ""
+                if refdir and not os.path.exists(rp):
+                    os.remove(full); ref_decisions.append((path, "ref-deleted"))
+                else:
+                    ref_decisions.append((path, "ref-kept"))
     else:  # M / T
         b, theirs = blob(base, path), blob(target, path)
         if ours is None:
@@ -97,6 +142,11 @@ for st, path, newmode in entries:
             write(path, theirs, newmode); cat = "fast-forward"
         elif b is None or theirs is None or b"\0" in ours or b"\0" in (b or b"") or b"\0" in (theirs or b""):
             cat = "conflict"; conflicts.append((path, 1))
+            if policy == "ref":
+                data, lab = ref_pick(path, ours, theirs)
+                ref_decisions.append((path, lab))
+                if data is not None:
+                    write(path, data, newmode)
         else:
             with tempfile.TemporaryDirectory() as td:
                 fo, fb, ft = (os.path.join(td, n) for n in ("o", "b", "t"))
@@ -111,6 +161,16 @@ for st, path, newmode in entries:
                         open(cp, "wb").write(r.stdout)
                     if policy == "markers":
                         write(path, r.stdout, newmode)
+                    elif policy == "ref":
+                        data, lab = ref_pick(path, ours, theirs)
+                        if data is not None:
+                            write(path, data, newmode); ref_decisions.append((path, lab))
+                        else:
+                            r2 = git(td, "merge-file", "-p", "--ours", "-L", "mint", "-L", "base", "-L", "upstream", fo, fb, ft)
+                            write(path, r2.stdout, newmode); ref_decisions.append((path, lab + "->ours"))
+                    elif policy == "ours":
+                        r2 = git(td, "merge-file", "-p", "--ours", "-L", "mint", "-L", "base", "-L", "upstream", fo, fb, ft)
+                        write(path, r2.stdout, newmode); resolved_ours.append((path, r.returncode))
                     elif policy == "upstream" and not is_critical(path):
                         r2 = git(td, "merge-file", "-p", "--theirs", "-L", "mint", "-L", "base", "-L", "upstream", fo, fb, ft)
                         write(path, r2.stdout, newmode); applied_conflicts.append(path)
@@ -122,13 +182,27 @@ for st, path, newmode in entries:
 total = sum(stats.values())
 lines = ["# Upstream merge: %s -> %s" % (base, target), "",
          "policy: `%s`" % policy, "", "| result | files |", "|---|---|"]
-for k in ("fast-forward", "merged", "added", "deleted", "already", "missing", "conflict", "error"):
+for k in ("fast-forward", "merged", "added", "deleted", "already", "missing", "excluded", "conflict", "error"):
     lines.append("| %s | %d |" % (k, stats.get(k, 0)))
 lines.append("| **total** | **%d** |" % total)
 regions = sum(n for _, n in conflicts)
 lines += ["", "Conflict files: **%d**, conflict regions: **%d**" % (len(conflicts), regions), ""]
 if policy == "upstream":
     lines.append("Conflict files resolved to upstream (non-critical paths): %d" % len(applied_conflicts))
+    lines.append("")
+if policy == "ref":
+    cnt = collections.Counter(l for _, l in ref_decisions)
+    lines.append("Conflict files resolved from the reference tree: %s" % dict(cnt))
+    lines.append("")
+    with open(os.path.join(out, "ref_decisions.tsv"), "w") as f:
+        f.write("decision\tpath\n")
+        for p, l in sorted(ref_decisions, key=lambda x: (x[1], x[0])):
+            f.write("%s\t%s\n" % (l, p))
+if policy == "ours":
+    lines.append("Conflict hunks kept as Mint in %d files (the upstream side of those hunks is NOT applied)" % len(resolved_ours))
+    lines.append("")
+if excluded:
+    lines.append("Excluded from the merge (kept as Mint): %d files under `%s`" % (len(excluded), ", ".join(exclude)))
     lines.append("")
 rows = [(a, c["conflict"]) for a, c in by_area.items() if c.get("conflict")]
 lines += ["| area | conflict files | critical |", "|---|---|---|"]
@@ -139,7 +213,7 @@ lines += ["%-4d %s%s" % (n, p, "  [critical]" if is_critical(p) else "") for p, 
 lines += ["```", "</details>", ""]
 open(os.path.join(out, "merge_report.md"), "w").write("\n".join(lines))
 json.dump({"stats": dict(stats), "conflicts": conflicts, "regions": regions,
-           "resolved_to_upstream": applied_conflicts}, open(os.path.join(out, "merge_summary.json"), "w"), indent=1)
+           "resolved_to_upstream": applied_conflicts, "resolved_to_mint": resolved_ours, "excluded": excluded, "ref_decisions": ref_decisions}, open(os.path.join(out, "merge_summary.json"), "w"), indent=1)
 with open(os.path.join(out, "conflicts.tsv"), "w") as f:
     f.write("regions\tcritical\tpath\n")
     for p, n in sorted(conflicts, key=lambda x: -x[1]):

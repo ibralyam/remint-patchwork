@@ -9,16 +9,30 @@ One file does everything: `.github/workflows/upgrade-merge.yml`.
    (Mint version + base version + upstream version, `git merge-file`):
    fast-forward, merged, added, deleted, already present, missing, conflict.
 4. Conflicting files are handled by `policy`:
-   - `keep-mint` (default): the file stays as Mint's; it is listed for manual porting.
+   - `ref` (default): copy the file from a **reference tree** that already carries the same upstream range
+     on a Mint-derived source. Default reference: `shumway66/android_kernel_samsung_exynos9610_mint` tag `v3.0`
+     (Linux 4.14.357 OpenELA, a fork of FreshROMs Mint). `ref_decisions.tsv` says, per file, whether the
+     reference took the upstream side, kept Mint's, or merged by hand. Files absent in the reference fall back to `ours`.
+   - `ours` (default): every non-conflicting upstream change is merged; in conflicting hunks the Mint side is kept
+     (Mint carries many 4.19/5.x backports that the plain 4.14 stable code would undo).
+   - `keep-mint`: the whole file stays as Mint's; it is listed for manual porting.
    - `upstream`: take the upstream side, except in critical Samsung paths (sched, mm, arm64, selinux...).
    - `markers`: write conflict markers (the build will fail; for manual editing).
+   `exclude` lists path prefixes that are never merged (default `arch/,Makefile,include/linux/cred.h,kernel/cred.c`).
 5. Sets SUBLEVEL, then (optional) builds a flashable zip with Mint's own `build.sh` (root = Mint's RKSU).
 
 ## Setup
 1. Repo -> **Add file -> Create new file**, name `.github/workflows/upgrade-merge.yml`, paste `upgrade-merge.yml`, Commit.
 2. **Actions -> Re-Mint upgrade -> Run workflow**.
 3. First run: untick `build` (about 5 min) and read the **Summary** page.
-4. Then run again with `build` ticked. If the build fails, send the last 60 lines of the failing step.
+4. Then run again with `build` ticked. `keep_going` (default on) builds with `make -k`, so one run lists ALL
+   compile errors. The Summary shows the unique errors and the failing files; send that page.
+
+## Reference trees that already run 4.14.357 on A50
+- `shumway66/android_kernel_samsung_exynos9610_mint` (Mint fork, tag `v3.0`, branch `ultimate-a50`).
+- `SOVR-Technologies/SOVR-Kernel-A50` (Mint-derived, 4.14.357 OpenELA + ELTS backports).
+Quick path without any merge: run the build workflow (`remint.yml`) with `source_repo` /
+`source_ref` pointing at one of them.
 
 ## Artifacts
 - `merge-report`: `merge_report.md`, `merge_summary.json`, `conflicts.tsv` (regions per file, critical flag)
