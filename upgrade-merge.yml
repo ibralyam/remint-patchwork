@@ -13,7 +13,7 @@ on:
         description: "What to do with conflicting hunks"
         type: choice
         default: ref
-        options: [ref, ours, keep-mint, upstream, markers]
+        options: [ref, ref-first, ours, keep-mint, upstream, markers]
       ref_repo:
         description: "Reference tree: a Mint-derived repo that already carries the target (used by policy ref)"
         default: "shumway66/android_kernel_samsung_exynos9610_mint"
@@ -103,6 +103,9 @@ jobs:
             ref         for conflicting files, copy the version from a reference tree that already carries the same
                         upstream range on a Mint-derived source (e.g. a Mint fork at 4.14.357); falls back to `ours`
                         when the file is not in the reference. Decisions are written to ref_decisions.tsv
+            ref-first   for every file the upstream range touches, use the reference tree's version when it has the file
+                        (so the result matches a tree known to build); files the reference lacks are merged like `ours`;
+                        files deleted upstream are deleted unless the reference still has them
             upstream    take the upstream side for conflicting hunks, except in CRITICAL paths (kept as Mint)
             markers     write the file with conflict markers (the build will fail; for manual editing)
 
@@ -206,7 +209,19 @@ jobs:
               full = os.path.join(mint, path)
               ours = open(full, "rb").read() if os.path.isfile(full) else None
               cat = None
-              if st == "A":
+              rp = os.path.join(refdir, path) if refdir else ""
+              if policy == "ref-first" and refdir and os.path.isfile(rp) and not os.path.islink(rp) and not (st != "A" and ours is None):
+                  data = open(rp, "rb").read()
+                  if ours == data:
+                      cat = "already"
+                  else:
+                      write(path, data, newmode); cat = "ref"
+              elif policy == "ref-first" and refdir and st == "D":
+                  if ours is not None:
+                      os.remove(full); cat = "deleted"
+                  else:
+                      cat = "already"
+              elif st == "A":
                   theirs = blob(target, path)
                   if ours is None:
                       write(path, theirs, newmode); cat = "added"
@@ -269,7 +284,7 @@ jobs:
                                   else:
                                       r2 = git(td, "merge-file", "-p", "--ours", "-L", "mint", "-L", "base", "-L", "upstream", fo, fb, ft)
                                       write(path, r2.stdout, newmode); ref_decisions.append((path, lab + "->ours"))
-                              elif policy == "ours":
+                              elif policy in ("ours", "ref-first"):
                                   r2 = git(td, "merge-file", "-p", "--ours", "-L", "mint", "-L", "base", "-L", "upstream", fo, fb, ft)
                                   write(path, r2.stdout, newmode); resolved_ours.append((path, r.returncode))
                               elif policy == "upstream" and not is_critical(path):
@@ -322,7 +337,7 @@ jobs:
           total = sum(stats.values())
           lines = ["# Upstream merge: %s -> %s" % (base, target), "",
                    "policy: `%s`" % policy, "", "| result | files |", "|---|---|"]
-          for k in ("fast-forward", "merged", "added", "deleted", "already", "missing", "excluded", "conflict", "error"):
+          for k in ("ref", "fast-forward", "merged", "added", "deleted", "already", "missing", "excluded", "conflict", "error"):
               lines.append("| %s | %d |" % (k, stats.get(k, 0)))
           lines.append("| **total** | **%d** |" % total)
           regions = sum(n for _, n in conflicts)
@@ -338,7 +353,7 @@ jobs:
                   f.write("decision\tpath\n")
                   for p, l in sorted(ref_decisions, key=lambda x: (x[1], x[0])):
                       f.write("%s\t%s\n" % (l, p))
-          if policy == "ours":
+          if policy in ("ours", "ref-first"):
               lines.append("Conflict hunks kept as Mint in %d files (the upstream side of those hunks is NOT applied)" % len(resolved_ours))
               lines.append("")
           if adopted:
@@ -401,8 +416,8 @@ jobs:
           fetch_tag "$BASE"
           fetch_tag "$TARGET"
 
-      - name: Clone reference tree (policy ref)
-        if: ${{ env.POLICY == 'ref' }}
+      - name: Clone reference tree (policy ref, ref-first)
+        if: ${{ env.POLICY == 'ref' || env.POLICY == 'ref-first' }}
         run: |
           if git clone --depth 1 -b "$REF_REF" "https://github.com/$REF_REPO" refkernel; then
             git -C refkernel log -1 --oneline
@@ -424,7 +439,7 @@ jobs:
       - name: Three-way merge of the upstream range
         run: |
           if [ -n "$EXCLUDE_IN" ]; then EXCLUDE="$EXCLUDE_IN"
-          elif [ "$POLICY" = "ref" ]; then EXCLUDE="Makefile"
+          elif [ "$POLICY" = "ref" ] || [ "$POLICY" = "ref-first" ]; then EXCLUDE="Makefile"
           else EXCLUDE="arch/,Makefile,include/linux/cred.h,kernel/cred.c"; fi
           if [ "$ADOPT_IN" = "none" ]; then ADOPT=""
           elif [ -n "$ADOPT_IN" ]; then ADOPT="$ADOPT_IN"
