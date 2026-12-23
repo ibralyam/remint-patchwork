@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Three-way file merge of an upstream kernel range into the Mint working tree.
 
-usage: merge_upstream.py <mint_dir> <ref_repo> <base_tag> <target_tag> <out_dir> <policy> [exclude_prefixes] [reference_tree_dir]
+usage: merge_upstream.py <mint_dir> <ref_repo> <base_tag> <target_tag> <out_dir> <policy> [exclude_prefixes] [reference_tree_dir] [adopt_prefixes]
 
 For every file changed between <base_tag> and <target_tag> in <ref_repo>, merge
 (Mint version, base version, upstream version) with `git merge-file`.
@@ -17,12 +17,19 @@ policy (what to do with files that have real conflicts):
   markers     write the file with conflict markers (the build will fail; for manual editing)
 
 exclude_prefixes: comma separated path prefixes that are never merged (the Mint file is kept as is).
+
+adopt_prefixes: comma separated path prefixes (needs reference_tree_dir). After the merge, every file of the
+reference tree under these prefixes replaces the merged file. Use it for code whose files must match each other
+exactly (cred.h + cred.c, arm64 headers): a per-file merge can mix upstream and Mint halves of one change.
+Files that are excluded are never adopted; files missing from the reference are left as merged.
 """
 import collections, json, os, re, subprocess, sys, tempfile
 
 mint, ref, base, target, out, policy = sys.argv[1:7]
 exclude = tuple(x for x in (sys.argv[7].split(",") if len(sys.argv) > 7 else []) if x)
 refdir = sys.argv[8] if len(sys.argv) > 8 and sys.argv[8] else ""
+adopt = tuple(x for x in (sys.argv[9].split(",") if len(sys.argv) > 9 else []) if x)
+adopted = []
 ref_decisions = []
 os.makedirs(out, exist_ok=True)
 CONF_DIR = os.path.join(out, "conflict_files")
@@ -179,6 +186,31 @@ for st, path, newmode in entries:
     stats[cat] += 1
     by_area[area(path)][cat] += 1
 
+def adopt_from_ref():
+    for prefix in adopt:
+        top = os.path.join(refdir, prefix)
+        if os.path.isfile(top):
+            found = [prefix]
+        else:
+            found = []
+            for dp, dn, fn in os.walk(top):
+                dn[:] = [d for d in dn if d != ".git"]
+                found += [os.path.relpath(os.path.join(dp, f), refdir) for f in fn]
+        for rel in sorted(found):
+            src = os.path.join(refdir, rel)
+            if os.path.islink(src) or (exclude and rel.startswith(exclude)):
+                continue
+            data = open(src, "rb").read()
+            dst = os.path.join(mint, rel)
+            if os.path.isfile(dst) and open(dst, "rb").read() == data:
+                continue
+            write(rel, data, "100755" if os.access(src, os.X_OK) else None)
+            adopted.append(rel)
+
+
+if adopt and refdir:
+    adopt_from_ref()
+
 total = sum(stats.values())
 lines = ["# Upstream merge: %s -> %s" % (base, target), "",
          "policy: `%s`" % policy, "", "| result | files |", "|---|---|"]
@@ -201,6 +233,9 @@ if policy == "ref":
 if policy == "ours":
     lines.append("Conflict hunks kept as Mint in %d files (the upstream side of those hunks is NOT applied)" % len(resolved_ours))
     lines.append("")
+if adopted:
+    lines.append("Adopted from the reference tree (`%s`): %d files" % (", ".join(adopt), len(adopted)))
+    lines.append("")
 if excluded:
     lines.append("Excluded from the merge (kept as Mint): %d files under `%s`" % (len(excluded), ", ".join(exclude)))
     lines.append("")
@@ -213,7 +248,7 @@ lines += ["%-4d %s%s" % (n, p, "  [critical]" if is_critical(p) else "") for p, 
 lines += ["```", "</details>", ""]
 open(os.path.join(out, "merge_report.md"), "w").write("\n".join(lines))
 json.dump({"stats": dict(stats), "conflicts": conflicts, "regions": regions,
-           "resolved_to_upstream": applied_conflicts, "resolved_to_mint": resolved_ours, "excluded": excluded, "ref_decisions": ref_decisions}, open(os.path.join(out, "merge_summary.json"), "w"), indent=1)
+           "resolved_to_upstream": applied_conflicts, "resolved_to_mint": resolved_ours, "excluded": excluded, "adopted": adopted, "ref_decisions": ref_decisions}, open(os.path.join(out, "merge_summary.json"), "w"), indent=1)
 with open(os.path.join(out, "conflicts.tsv"), "w") as f:
     f.write("regions\tcritical\tpath\n")
     for p, n in sorted(conflicts, key=lambda x: -x[1]):
