@@ -97,6 +97,35 @@ class MergeUpstream(Fixture):
         self.assertIn("mint 4", read(self.mint, "c_conflict.c"))
         self.assertIn("absent-in-ref->ours", read(self.out, "ref_decisions.tsv"))
 
+    def adopt_fixture(self):
+        self.build()
+        refdir = os.path.join(self.tmp, "reftree")
+        write(refdir, "arch/x.c", "ref arch\n")
+        write(refdir, "arch/only_ref.c", "only in ref\n")
+        write(refdir, "b_merge.c", "ref b\n")
+        return refdir
+
+    def test_adopt_replaces_merged_files_from_reference(self):
+        refdir = self.adopt_fixture()
+        self.run_tool("merge_upstream.py", self.mint, self.ref, "base", "target", self.out, "ours", "", refdir, "arch/")
+        self.assertEqual(read(self.mint, "arch/x.c"), "ref arch\n")
+        self.assertEqual(read(self.mint, "arch/only_ref.c"), "only in ref\n")
+        self.assertTrue(read(self.mint, "b_merge.c").endswith("mint tail\n"))  # outside the prefix
+        r = json.loads(read(self.out, "merge_summary.json"))
+        self.assertEqual(sorted(r["adopted"]), ["arch/only_ref.c", "arch/x.c"])
+        self.assertIn("Adopted from the reference tree", read(self.out, "merge_report.md"))
+
+    def test_adopt_accepts_a_single_file_and_skips_excluded(self):
+        refdir = self.adopt_fixture()
+        self.run_tool("merge_upstream.py", self.mint, self.ref, "base", "target", self.out, "ours", "arch/", refdir, "b_merge.c,arch/x.c")
+        self.assertEqual(read(self.mint, "b_merge.c"), "ref b\n")
+        self.assertEqual(read(self.mint, "arch/x.c"), self.base)  # excluded wins
+
+    def test_adopt_without_reference_does_nothing(self):
+        self.build()
+        self.run_tool("merge_upstream.py", self.mint, self.ref, "base", "target", self.out, "ours", "", "", "arch/")
+        self.assertEqual(json.loads(read(self.out, "merge_summary.json"))["adopted"], [])
+
     def test_reports_are_written(self):
         self.merge("ours")
         for f in ("merge_report.md", "merge_summary.json", "conflicts.tsv"):
