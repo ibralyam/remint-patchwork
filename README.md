@@ -13,6 +13,9 @@ One file does everything: `.github/workflows/upgrade-merge.yml`.
      on a Mint-derived source. Default reference: `shumway66/android_kernel_samsung_exynos9610_mint` tag `v3.0`
      (Linux 4.14.357 OpenELA, a fork of FreshROMs Mint). `ref_decisions.tsv` says, per file, whether the
      reference took the upstream side, kept Mint's, or merged by hand. Files absent in the reference fall back to `ours`.
+   - `ref-first`: for every file the upstream range touches, the reference tree's version is used when it has the
+     file; only files the reference lacks are merged (conflicts as `ours`). The result matches a tree that is known to
+     build, plus Mint-only files. Use it when `ref` stops at mixed upstream/Mint halves (see build-log 7: random.c rewrite).
    - `ours` (default): every non-conflicting upstream change is merged; in conflicting hunks the Mint side is kept
      (Mint carries many 4.19/5.x backports that the plain 4.14 stable code would undo).
    - `keep-mint`: the whole file stays as Mint's; it is listed for manual porting.
