@@ -26,6 +26,10 @@ reference tree under these prefixes replaces the merged file. Use it for code wh
 exactly (cred.h + cred.c, arm64 headers): a per-file merge can mix upstream and Mint halves of one change.
 Files that are excluded are never adopted; files missing from the reference are left as merged.
 
+adopt_prefixes may be `*`: every file of the reference tree (except SKIP_ADOPT: build scripts, defconfigs, docs, tools,
+toolchain, KernelSU) replaces the Mint file. With policy ref-first this also covers files the upstream range does not
+touch but the reference changed (e.g. classmap.h must match capability.h).
+
 policy ref also adopts the siblings of every file it took from the reference: same directory, same name,
 extension .c/.h/.S (a header resolved from the reference with a source file merged from upstream does not compile,
 e.g. rt5665.h without rt5665.c).
@@ -205,6 +209,15 @@ for st, path, newmode in entries:
     stats[cat] += 1
     by_area[area(path)][cat] += 1
 
+SKIP_ADOPT = (".git", ".elts", "arch/arm64/configs", "kernel/configs", "build.sh", "build_ultimate.sh", "build.sh.bak",
+              "build.log", "built", "built2", "toolchain", "README", "README_ULTIMATE.md", "Documentation", "tools",
+              "scripts/dtc/include-prefixes", "KernelSU", "drivers/kernelsu")
+
+
+def skipped(rel):
+    return any(rel == k or rel.startswith(k + "/") for k in SKIP_ADOPT)
+
+
 TOOK_REF = ("ref==upstream", "ref==mint", "ref-hand-merged")
 
 
@@ -221,23 +234,28 @@ def ref_siblings():
 def adopt_from_ref():
     todo = []
     for prefix in adopt:
-        top = os.path.join(refdir, prefix)
+        top = refdir if prefix == "*" else os.path.join(refdir, prefix)
         if os.path.isfile(top):
             todo.append(prefix)
         else:
             for dp, dn, fn in os.walk(top):
-                dn[:] = [d for d in dn if d != ".git"]
-                todo += [os.path.relpath(os.path.join(dp, f), refdir) for f in fn]
+                rel_dir = os.path.relpath(dp, refdir)
+                dn[:] = [d for d in dn if not (prefix == "*" and skipped(os.path.normpath(os.path.join(rel_dir, d))))]
+                todo += [os.path.relpath(os.path.join(dp, f), refdir) for f in fn
+                         if not (prefix == "*" and skipped(os.path.relpath(os.path.join(dp, f), refdir)))]
     if policy == "ref":
         todo += ref_siblings()
     for rel in sorted(set(todo)):
         src = os.path.join(refdir, rel)
         if os.path.islink(src) or (exclude and rel.startswith(exclude)):
             continue
-        data = open(src, "rb").read()
         dst = os.path.join(mint, rel)
-        if os.path.isfile(dst) and open(dst, "rb").read() == data:
-            continue
+        if os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(src):
+            with open(src, "rb") as a, open(dst, "rb") as b:
+                if a.read() == b.read():
+                    continue
+        with open(src, "rb") as a:
+            data = a.read()
         write(rel, data, "100755" if os.access(src, os.X_OK) else None)
         adopted.append(rel)
 
