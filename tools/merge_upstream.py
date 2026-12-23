@@ -22,6 +22,10 @@ adopt_prefixes: comma separated path prefixes (needs reference_tree_dir). After 
 reference tree under these prefixes replaces the merged file. Use it for code whose files must match each other
 exactly (cred.h + cred.c, arm64 headers): a per-file merge can mix upstream and Mint halves of one change.
 Files that are excluded are never adopted; files missing from the reference are left as merged.
+
+policy ref also adopts the siblings of every file it took from the reference: same directory, same name,
+extension .c/.h/.S (a header resolved from the reference with a source file merged from upstream does not compile,
+e.g. rt5665.h without rt5665.c).
 """
 import collections, json, os, re, subprocess, sys, tempfile
 
@@ -186,29 +190,43 @@ for st, path, newmode in entries:
     stats[cat] += 1
     by_area[area(path)][cat] += 1
 
+TOOK_REF = ("ref==upstream", "ref==mint", "ref-hand-merged")
+
+
+def ref_siblings():
+    out = []
+    for path, label in ref_decisions:
+        if label not in TOOK_REF:
+            continue
+        stem = os.path.splitext(path)[0]
+        out += [stem + e for e in (".c", ".h", ".S") if stem + e != path and os.path.isfile(os.path.join(refdir, stem + e))]
+    return out
+
+
 def adopt_from_ref():
+    todo = []
     for prefix in adopt:
         top = os.path.join(refdir, prefix)
         if os.path.isfile(top):
-            found = [prefix]
+            todo.append(prefix)
         else:
-            found = []
             for dp, dn, fn in os.walk(top):
                 dn[:] = [d for d in dn if d != ".git"]
-                found += [os.path.relpath(os.path.join(dp, f), refdir) for f in fn]
-        for rel in sorted(found):
-            src = os.path.join(refdir, rel)
-            if os.path.islink(src) or (exclude and rel.startswith(exclude)):
-                continue
-            data = open(src, "rb").read()
-            dst = os.path.join(mint, rel)
-            if os.path.isfile(dst) and open(dst, "rb").read() == data:
-                continue
-            write(rel, data, "100755" if os.access(src, os.X_OK) else None)
-            adopted.append(rel)
+                todo += [os.path.relpath(os.path.join(dp, f), refdir) for f in fn]
+    if policy == "ref":
+        todo += ref_siblings()
+    for rel in sorted(set(todo)):
+        src = os.path.join(refdir, rel)
+        if os.path.islink(src) or (exclude and rel.startswith(exclude)):
+            continue
+        data = open(src, "rb").read()
+        dst = os.path.join(mint, rel)
+        if os.path.isfile(dst) and open(dst, "rb").read() == data:
+            continue
+        write(rel, data, "100755" if os.access(src, os.X_OK) else None)
+        adopted.append(rel)
 
-
-if adopt and refdir:
+if refdir and (adopt or policy == "ref"):
     adopt_from_ref()
 
 total = sum(stats.values())
@@ -234,7 +252,7 @@ if policy == "ours":
     lines.append("Conflict hunks kept as Mint in %d files (the upstream side of those hunks is NOT applied)" % len(resolved_ours))
     lines.append("")
 if adopted:
-    lines.append("Adopted from the reference tree (`%s`): %d files" % (", ".join(adopt), len(adopted)))
+    lines.append("Adopted from the reference tree (`%s` + siblings of reference-resolved files): %d files" % (", ".join(adopt), len(adopted)))
     lines.append("")
 if excluded:
     lines.append("Excluded from the merge (kept as Mint): %d files under `%s`" % (len(excluded), ", ".join(exclude)))
