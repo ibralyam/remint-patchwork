@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Add `adopt` (merge_upstream.py `adopt_prefixes`): copy cred and arm64 files from the reference tree after the merge. Fixes the `cred.h` and `kvm_host.h` compile errors of the first 4.14.357 run.
+- Add a test that the tool embedded in `upgrade-merge.yml` equals `tools/merge_upstream.py`.
 - Add unit tests for `merge_upstream.py`, `analyze_files.py` and `analyze_commits.py`.
 - Add a test that keeps the root workflow copies in sync with `.github/workflows/`.
 - Add a `tests` workflow (compile, YAML check, unit tests).
