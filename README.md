@@ -15,7 +15,8 @@ One file does everything: `.github/workflows/upgrade-merge.yml`.
      reference took the upstream side, kept Mint's, or merged by hand. Files absent in the reference fall back to `ours`.
    - `ref-first`: for every file the upstream range touches, the reference tree's version is used when it has the
      file; only files the reference lacks are merged (conflicts as `ours`). The result matches a tree that is known to
-     build, plus Mint-only files. Use it when `ref` stops at mixed upstream/Mint halves (see build-log 7: random.c rewrite).
+     build, plus Mint-only files. It also adopts reference files the range does not touch (`adopt` = `*`, minus
+     defconfigs, build scripts, docs, tools), e.g. `classmap.h` has to match `capability.h` (build-log 8). Use it when `ref` stops at mixed upstream/Mint halves (see build-log 7: random.c rewrite).
    - `ours` (default): every non-conflicting upstream change is merged; in conflicting hunks the Mint side is kept
      (Mint carries many 4.19/5.x backports that the plain 4.14 stable code would undo).
    - `keep-mint`: the whole file stays as Mint's; it is listed for manual porting.
