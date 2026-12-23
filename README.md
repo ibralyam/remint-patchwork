@@ -18,11 +18,14 @@ One file does everything: `.github/workflows/upgrade-merge.yml`.
    - `keep-mint`: the whole file stays as Mint's; it is listed for manual porting.
    - `upstream`: take the upstream side, except in critical Samsung paths (sched, mm, arm64, selinux...).
    - `markers`: write conflict markers (the build will fail; for manual editing).
-   `adopt` (policy `ref` only, default `arch/arm64/include,arch/arm64/kernel,arch/arm64/mm,include/linux/cred.h,kernel/cred.c`)
+   `adopt` (policy `ref` only, default `arch/arm64/include,arch/arm64/kernel,arch/arm64/mm,include/linux/cred.h,kernel/cred.c,include/linux/overflow.h,include/linux/random.h,drivers/char/random.c,net/wireguard`)
    copies those paths from the reference tree after the merge. A per-file merge can take the upstream half of a
    change in one file and the Mint half in another (seen in build-log 6: `cred.h` with `atomic_long_t usage` but an
    `atomic_inc_not_zero` call, and `kvm_host.h` using a Spectre-BHB helper that does not exist in the arm64 tree).
-   Set `adopt` to `none` to turn it off.
+   Policy `ref` also adopts the `.c/.h/.S` siblings of every file it took from the reference (build-log 7:
+   `rt5665.h` from the reference with `rt5665.c` merged from upstream). The reference tree does not carry the
+   upstream random.c rewrite, so `random.h`, `random.c` and WireGuard's compat layer stay as in the reference.
+   Set `adopt` to `none` to turn the prefix list off.
    `exclude` lists path prefixes that are never merged (default `arch/,Makefile,include/linux/cred.h,kernel/cred.c`).
 5. Sets SUBLEVEL, then (optional) builds a flashable zip with Mint's own `build.sh` (root = Mint's RKSU).
 
