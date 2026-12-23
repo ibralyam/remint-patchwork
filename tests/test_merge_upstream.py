@@ -162,6 +162,24 @@ class MergeUpstream(Fixture):
         self.assertFalse(os.path.exists(os.path.join(self.mint, "e_del.c")))
         self.assertIn("mint 4", read(self.mint, "c_conflict.c"))  # fallback is `ours`
 
+    def test_adopt_star_copies_reference_files_the_range_does_not_touch(self):
+        self.build()
+        write(self.mint, "untouched.h", "mint\n")
+        write(self.mint, "arch/arm64/configs/a50_defconfig", "mint config\n")
+        refdir = os.path.join(self.tmp, "reftree")
+        write(refdir, "untouched.h", "ref\n")
+        write(refdir, "ref_only.h", "ref only\n")
+        write(refdir, "arch/arm64/configs/a50_defconfig", "ref config\n")
+        write(refdir, "Documentation/x.rst", "doc\n")
+        os.makedirs(os.path.join(refdir, "scripts/dtc/include-prefixes"))
+        os.symlink("../../../arch", os.path.join(refdir, "scripts/dtc/include-prefixes/arm"))
+        self.run_tool("merge_upstream.py", self.mint, self.ref, "base", "target", self.out, "ref-first", "", refdir, "*")
+        self.assertEqual(read(self.mint, "untouched.h"), "ref\n")
+        self.assertEqual(read(self.mint, "ref_only.h"), "ref only\n")
+        self.assertEqual(read(self.mint, "arch/arm64/configs/a50_defconfig"), "mint config\n")  # skipped
+        self.assertFalse(os.path.exists(os.path.join(self.mint, "Documentation")))
+        self.assertFalse(os.path.exists(os.path.join(self.mint, "scripts/dtc/include-prefixes/arm")))
+
     def test_adopt_without_reference_does_nothing(self):
         self.build()
         self.run_tool("merge_upstream.py", self.mint, self.ref, "base", "target", self.out, "ours", "", "", "arch/")
