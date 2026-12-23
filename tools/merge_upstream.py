@@ -13,6 +13,9 @@ policy (what to do with files that have real conflicts):
   ref         for conflicting files, copy the version from a reference tree that already carries the same
               upstream range on a Mint-derived source (e.g. a Mint fork at 4.14.357); falls back to `ours`
               when the file is not in the reference. Decisions are written to ref_decisions.tsv
+  ref-first   for every file the upstream range touches, use the reference tree's version when it has the file
+              (so the result matches a tree known to build); files the reference lacks are merged like `ours`;
+              files deleted upstream are deleted unless the reference still has them
   upstream    take the upstream side for conflicting hunks, except in CRITICAL paths (kept as Mint)
   markers     write the file with conflict markers (the build will fail; for manual editing)
 
@@ -116,7 +119,19 @@ for st, path, newmode in entries:
     full = os.path.join(mint, path)
     ours = open(full, "rb").read() if os.path.isfile(full) else None
     cat = None
-    if st == "A":
+    rp = os.path.join(refdir, path) if refdir else ""
+    if policy == "ref-first" and refdir and os.path.isfile(rp) and not os.path.islink(rp) and not (st != "A" and ours is None):
+        data = open(rp, "rb").read()
+        if ours == data:
+            cat = "already"
+        else:
+            write(path, data, newmode); cat = "ref"
+    elif policy == "ref-first" and refdir and st == "D":
+        if ours is not None:
+            os.remove(full); cat = "deleted"
+        else:
+            cat = "already"
+    elif st == "A":
         theirs = blob(target, path)
         if ours is None:
             write(path, theirs, newmode); cat = "added"
@@ -179,7 +194,7 @@ for st, path, newmode in entries:
                         else:
                             r2 = git(td, "merge-file", "-p", "--ours", "-L", "mint", "-L", "base", "-L", "upstream", fo, fb, ft)
                             write(path, r2.stdout, newmode); ref_decisions.append((path, lab + "->ours"))
-                    elif policy == "ours":
+                    elif policy in ("ours", "ref-first"):
                         r2 = git(td, "merge-file", "-p", "--ours", "-L", "mint", "-L", "base", "-L", "upstream", fo, fb, ft)
                         write(path, r2.stdout, newmode); resolved_ours.append((path, r.returncode))
                     elif policy == "upstream" and not is_critical(path):
@@ -232,7 +247,7 @@ if refdir and (adopt or policy == "ref"):
 total = sum(stats.values())
 lines = ["# Upstream merge: %s -> %s" % (base, target), "",
          "policy: `%s`" % policy, "", "| result | files |", "|---|---|"]
-for k in ("fast-forward", "merged", "added", "deleted", "already", "missing", "excluded", "conflict", "error"):
+for k in ("ref", "fast-forward", "merged", "added", "deleted", "already", "missing", "excluded", "conflict", "error"):
     lines.append("| %s | %d |" % (k, stats.get(k, 0)))
 lines.append("| **total** | **%d** |" % total)
 regions = sum(n for _, n in conflicts)
@@ -248,7 +263,7 @@ if policy == "ref":
         f.write("decision\tpath\n")
         for p, l in sorted(ref_decisions, key=lambda x: (x[1], x[0])):
             f.write("%s\t%s\n" % (l, p))
-if policy == "ours":
+if policy in ("ours", "ref-first"):
     lines.append("Conflict hunks kept as Mint in %d files (the upstream side of those hunks is NOT applied)" % len(resolved_ours))
     lines.append("")
 if adopted:
