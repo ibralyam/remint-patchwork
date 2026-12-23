@@ -121,6 +121,24 @@ class MergeUpstream(Fixture):
         self.assertEqual(read(self.mint, "b_merge.c"), "ref b\n")
         self.assertEqual(read(self.mint, "arch/x.c"), self.base)  # excluded wins
 
+    def test_policy_ref_adopts_siblings_of_reference_resolved_files(self):
+        base = lines(1, 2, 3, 4, 5, 6, 7, 8)
+        write(self.ref, "drv/x.h", base)
+        write(self.ref, "drv/x.c", base)
+        self.commit(self.ref, "base", "base")
+        write(self.ref, "drv/x.h", base.replace("line 4", "upstream 4"))
+        write(self.ref, "drv/x.c", base + "upstream c\n")
+        self.commit(self.ref, "target", "target")
+        write(self.mint, "drv/x.h", base.replace("line 4", "mint 4"))
+        write(self.mint, "drv/x.c", base)
+        refdir = os.path.join(self.tmp, "reftree")
+        write(refdir, "drv/x.h", "ref header\n")
+        write(refdir, "drv/x.c", "ref source\n")
+        self.run_tool("merge_upstream.py", self.mint, self.ref, "base", "target", self.out, "ref", "", refdir, "")
+        self.assertEqual(read(self.mint, "drv/x.h"), "ref header\n")
+        self.assertEqual(read(self.mint, "drv/x.c"), "ref source\n")  # would be upstream-merged otherwise
+        self.assertEqual(json.loads(read(self.out, "merge_summary.json"))["adopted"], ["drv/x.c"])
+
     def test_adopt_without_reference_does_nothing(self):
         self.build()
         self.run_tool("merge_upstream.py", self.mint, self.ref, "base", "target", self.out, "ours", "", "", "arch/")
