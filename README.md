@@ -45,4 +45,13 @@ Quick path without any merge: run the build workflow (`remint.yml`) with `source
   The build log shows it; fixes go in as small follow-up patches.
 - SELinux `permissive` is insecure; use it only for debugging.
 
+## Tests
+```
+python3 -m unittest discover -s tests -v
+```
+The tests build tiny git repos in a temp dir and run each tool on them: every merge policy, every
+file/commit category, and a check that the root `upgrade-*.yml` copies match `.github/workflows/`.
+If you edit a workflow, edit `.github/workflows/<name>.yml` and copy it over the root file.
+CI (`.github/workflows/tests.yml`) runs the same on every push.
+
 By ibralyam - t.me/ibralyam - github.com/ibralyam
