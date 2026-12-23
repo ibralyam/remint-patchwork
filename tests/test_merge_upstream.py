@@ -139,6 +139,29 @@ class MergeUpstream(Fixture):
         self.assertEqual(read(self.mint, "drv/x.c"), "ref source\n")  # would be upstream-merged otherwise
         self.assertEqual(json.loads(read(self.out, "merge_summary.json"))["adopted"], ["drv/x.c"])
 
+    def test_policy_ref_first_prefers_reference_files(self):
+        self.build()
+        refdir = os.path.join(self.tmp, "reftree")
+        write(refdir, "b_merge.c", "ref b\n")
+        write(refdir, "c_conflict.c", "ref c\n")
+        write(refdir, "e_del.c", "ref still has it\n")
+        self.run_tool("merge_upstream.py", self.mint, self.ref, "base", "target", self.out, "ref-first", "", refdir)
+        self.assertEqual(read(self.mint, "b_merge.c"), "ref b\n")  # reference wins even when a clean merge exists
+        self.assertEqual(read(self.mint, "c_conflict.c"), "ref c\n")
+        self.assertEqual(read(self.mint, "e_del.c"), "ref still has it\n")  # upstream deleted it, reference kept it
+        self.assertTrue(read(self.mint, "a_ff.c").endswith("upstream tail\n"))  # not in the reference: merged
+        self.assertTrue(os.path.isfile(os.path.join(self.mint, "f_new.c")))
+        s = json.loads(read(self.out, "merge_summary.json"))["stats"]
+        self.assertEqual(s["ref"], 3)
+
+    def test_policy_ref_first_deletes_when_reference_lacks_file(self):
+        self.build()
+        refdir = os.path.join(self.tmp, "emptyref")
+        os.makedirs(refdir)
+        self.run_tool("merge_upstream.py", self.mint, self.ref, "base", "target", self.out, "ref-first", "", refdir)
+        self.assertFalse(os.path.exists(os.path.join(self.mint, "e_del.c")))
+        self.assertIn("mint 4", read(self.mint, "c_conflict.c"))  # fallback is `ours`
+
     def test_adopt_without_reference_does_nothing(self):
         self.build()
         self.run_tool("merge_upstream.py", self.mint, self.ref, "base", "target", self.out, "ours", "", "", "arch/")
